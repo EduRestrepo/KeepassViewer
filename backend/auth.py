@@ -242,6 +242,8 @@ def _authenticate_ad(username, password, config):
     admin_u = config.get("admin_user", "")
     required_group = config.get("ad_group")
 
+    clean_username = username.split("\\")[-1].split("@")[0].strip()
+
     def role_for(user):
         return "admin" if admin_u and user.lower() == admin_u.lower() else "user"
 
@@ -257,15 +259,15 @@ def _authenticate_ad(username, password, config):
             if result.get("valid"):
                 if required_group:
                     groups = result.get("groups", [])
-                    if not any(required_group.lower() in g.lower() for g in groups):
-                        logger.info("AD bridge: %s not in required group", username)
+                    if not any(required_group.lower() in str(g).lower() for g in groups):
+                        logger.info("AD bridge: %s not in required group %s", username, required_group)
                         return None
-                return {"username": username, "role": role_for(username)}
-            return None  # bridge reachable and rejected credentials
+                return {"username": clean_username, "role": role_for(clean_username)}
+            logger.debug("AD bridge reported invalid creds for %s, trying direct LDAP", username)
     except requests.exceptions.RequestException:
         logger.debug("AD bridge unavailable, falling back to direct LDAP")
 
-    # 2) Direct LDAP via service account DN lookup
+    # 2) Direct LDAP via proxy/server
     host, port = _parse_ldap_host(ad_server)
     service_pass = decrypt_value(config.get("admin_pass_ldap", "")) or config.get("ldap_service_pass", "")
     if service_pass:
@@ -273,46 +275,56 @@ def _authenticate_ad(username, password, config):
     else:
         service_user = username
         service_pass = password
-    # Backwards compatibility: original design reused admin creds. We now keep a
-    # dedicated optional field but degrade gracefully.
+
     try:
         server = LDAPServer(host, port=port, get_info=LDAP_ALL)
-        bind_user = service_user if "@" in service_user else f"{service_user}@{ad_domain.strip()}"
+        if "@" in service_user or "\\" in service_user:
+            bind_user = service_user
+        else:
+            bind_user = f"{service_user}@{ad_domain.strip()}"
+
         conn = LDAPConnection(server, user=bind_user, password=service_pass,
                               authentication=LDAP_SIMPLE, receive_timeout=10, auto_referrals=False)
         if not conn.bind():
-            conn = LDAPConnection(server, user=f"{ad_domain.strip()}\\{service_user}",
+            conn = LDAPConnection(server, user=f"{ad_domain.strip()}\\{clean_username}",
                                   password=service_pass, authentication=LDAP_NTLM,
                                   receive_timeout=10, auto_referrals=False)
             if not conn.bind():
-                logger.info("AD service bind failed: %s", conn.result)
+                logger.info("AD service bind failed for %s: %s", username, conn.result)
                 return None
 
         search_base = ",".join(f"DC={p}" for p in ad_domain.strip().split("."))
         conn.search(search_base=search_base,
-                    search_filter=f"(sAMAccountName={username.strip()})",
+                    search_filter=f"(sAMAccountName={clean_username})",
                     search_scope=SUBTREE,
                     attributes=["distinguishedName", "memberOf"])
         if not conn.entries:
+            logger.info("AD user %s not found in search", clean_username)
             return None
 
         user_entry = conn.entries[0]
         user_dn = user_entry.entry_dn
 
-        # Verify password by binding as the user's DN (bypasses 52f restriction)
+        # Verify password by binding as the user's DN
         user_conn = LDAPConnection(server, user=user_dn, password=password,
                                    authentication=LDAP_SIMPLE, receive_timeout=10, auto_referrals=False)
         if not user_conn.bind():
-            return None
+            # Try NTLM bind if SIMPLE DN bind fails
+            user_conn = LDAPConnection(server, user=f"{ad_domain.strip()}\\{clean_username}", password=password,
+                                       authentication=LDAP_NTLM, receive_timeout=10, auto_referrals=False)
+            if not user_conn.bind():
+                logger.info("AD user password bind failed for %s", username)
+                return None
 
         if required_group:
             user_groups = user_entry.memberOf.value if hasattr(user_entry, "memberOf") else []
             if isinstance(user_groups, str):
                 user_groups = [user_groups]
-            if not any(required_group.lower() in g.lower() for g in (user_groups or [])):
+            if not any(required_group.lower() in str(g).lower() for g in (user_groups or [])):
+                logger.info("AD direct: %s not in required group %s", username, required_group)
                 return None
 
-        return {"username": username, "role": role_for(username)}
+        return {"username": clean_username, "role": role_for(clean_username)}
     except Exception as e:
         logger.error("AD authentication error: %s", e)
         return None

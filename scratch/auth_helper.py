@@ -15,6 +15,8 @@ class AuthHandler(BaseHTTPRequestHandler):
                 # Sanitize credentials for PowerShell inclusion
                 escaped_user = username.replace("'", "''")
                 escaped_pass = password.replace("'", "''")
+                clean_user = username.split('\\')[-1].split('@')[0]
+                escaped_clean = clean_user.replace("'", "''")
                 
                 # PowerShell script block to validate via native .NET AD API
                 ps_code = f"""
@@ -23,7 +25,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                     $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new([System.DirectoryServices.AccountManagement.ContextType]::Domain, 'PEREZ-LLORCA.NET')
                     $valid = $pc.ValidateCredentials('{escaped_user}', '{escaped_pass}')
                     if ($valid) {{
-                        $searcher = [adsisearcher]"sAMAccountName={escaped_user}"
+                        $searcher = [adsisearcher]"(&(objectCategory=person)(objectClass=user)(|(sAMAccountName={escaped_clean})(userPrincipalName={escaped_user})))"
                         $result = $searcher.FindOne()
                         $groups = @()
                         if ($result) {{
