@@ -8,30 +8,50 @@ class AuthHandler(BaseHTTPRequestHandler):
             content_length = int(self.headers.get('Content-Length', 0))
             post_data = self.rfile.read(content_length)
             try:
-                data = json.loads(post_data.decode('utf-8'))
+                post_str = post_data.decode('utf-8', errors='replace')
+                try:
+                    data = json.loads(post_str)
+                except Exception:
+                    import re
+                    cleaned_json = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r'\\\\', post_str)
+                    data = json.loads(cleaned_json)
+
                 username = data.get('username', '')
                 password = data.get('password', '')
-                
-                # Sanitize credentials for PowerShell inclusion
-                escaped_user = username.replace("'", "''")
+
+
+                clean_user = username.split('\\')[-1].split('@')[0].strip()
+                if "@" in username or "\\" in username:
+                    bind_user = username
+                else:
+                    bind_user = f"{clean_user}@PEREZ-LLORCA.NET"
+
+                escaped_bind = bind_user.replace("'", "''")
                 escaped_pass = password.replace("'", "''")
-                clean_user = username.split('\\')[-1].split('@')[0]
                 escaped_clean = clean_user.replace("'", "''")
                 
                 # PowerShell script block to validate via native .NET AD API
                 ps_code = f"""
+                [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
                 Add-Type -AssemblyName System.DirectoryServices.AccountManagement
                 try {{
-                    $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new([System.DirectoryServices.AccountManagement.ContextType]::Domain, 'PEREZ-LLORCA.NET')
-                    $valid = $pc.ValidateCredentials('{escaped_user}', '{escaped_pass}')
+                    $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new(
+                        [System.DirectoryServices.AccountManagement.ContextType]::Domain,
+                        'PEREZ-LLORCA.NET',
+                        '{escaped_bind}',
+                        '{escaped_pass}'
+                    )
+                    $valid = $pc.ValidateCredentials('{escaped_clean}', '{escaped_pass}')
+                    if (-not $valid) {{
+                        $valid = $pc.ValidateCredentials('{escaped_bind}', '{escaped_pass}')
+                    }}
                     if ($valid) {{
-                        $searcher = [adsisearcher]"(&(objectCategory=person)(objectClass=user)(|(sAMAccountName={escaped_clean})(userPrincipalName={escaped_user})))"
-                        $result = $searcher.FindOne()
                         $groups = @()
-                        if ($result) {{
-                            $entry = $result.GetDirectoryEntry()
-                            foreach ($group in $entry.memberOf) {{
-                                $groups += $group
+                        $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, '{escaped_clean}')
+                        if ($u) {{
+                            foreach ($g in $u.GetAuthorizationGroups()) {{
+                                if ($g.Name) {{ $groups += $g.Name }}
+                                if ($g.DistinguishedName) {{ $groups += $g.DistinguishedName }}
                             }}
                         }}
                         $out = @{{ valid = $true; groups = $groups }}
@@ -43,19 +63,27 @@ class AuthHandler(BaseHTTPRequestHandler):
                 }}
                 $out | ConvertTo-Json
                 """
-                
-                # Execute PowerShell cleanly without profile loading
+
                 proc = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", ps_code],
-                    capture_output=True,
-                    text=True
+                    capture_output=True
                 )
-                
-                result = json.loads(proc.stdout.strip())
+
+                stdout_text = proc.stdout.decode('utf-8', errors='replace').strip()
+                start_idx = stdout_text.find('{')
+                end_idx = stdout_text.rfind('}')
+                if start_idx != -1 and end_idx != -1 and end_idx >= start_idx:
+                    json_str = stdout_text[start_idx:end_idx + 1]
+                    result = json.loads(json_str)
+                else:
+                    result = {"valid": False, "error": f"Non-JSON output: {stdout_text}"}
+
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.end_headers()
                 self.wfile.write(json.dumps(result).encode('utf-8'))
+
+
                 
             except Exception as e:
                 self.send_response(500)
