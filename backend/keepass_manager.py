@@ -87,6 +87,24 @@ class KeePassManager:
             return recurse(self.kp.root_group)
 
     # ----------------------------------------------------------------- #
+    def _save_db(self):
+        try:
+            self.kp.save()
+        except Exception as primary_err:
+            logger.warning("Standard pykeepass save failed (%s), attempting buffer write...", primary_err)
+            try:
+                import io
+                buf = io.BytesIO()
+                self.kp.save(filename=buf)
+                buf.seek(0)
+                content = buf.getvalue()
+                with open(self.file_path, "wb") as f:
+                    f.write(content)
+                logger.info("Buffer write succeeded.")
+            except Exception as secondary_err:
+                logger.error("Buffer write also failed: %s", secondary_err)
+                raise primary_err
+
     # ----------------------------------------------------------------- #
     # Groups
     # ----------------------------------------------------------------- #
@@ -102,7 +120,7 @@ class KeePassManager:
         with self.lock:
             parent = self._find_group_by_uuid(parent_uuid) or self.kp.root_group
             self.kp.add_group(parent, name)
-            self.kp.save()
+            self._save_db()
             return True
 
     def delete_group(self, group_uuid):
@@ -114,7 +132,7 @@ class KeePassManager:
             if not group or group == self.kp.root_group:
                 return False
             self.kp.delete_group(group)
-            self.kp.save()
+            self._save_db()
             return True
 
     # ----------------------------------------------------------------- #
@@ -138,7 +156,7 @@ class KeePassManager:
 
             try:
                 self.kp.add_entry(group, clean_title, clean_user, password, url=url, notes=notes)
-                self.kp.save()
+                self._save_db()
             except Exception as e:
                 if "already exists" in str(e).lower():
                     raise ValueError(f"Ya existe una entrada con el título \"{clean_title}\" en el grupo \"{group.name}\".")
@@ -186,7 +204,7 @@ class KeePassManager:
                 self.kp.move_entry(entry, target_group)
 
             try:
-                self.kp.save()
+                self._save_db()
             except Exception as e:
                 logger.error("Error saving updated entry: %s", e)
                 raise e
@@ -201,5 +219,5 @@ class KeePassManager:
             if not entry:
                 return False
             self.kp.delete_entry(entry)
-            self.kp.save()
+            self._save_db()
             return True
