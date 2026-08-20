@@ -161,11 +161,21 @@ function setupEventListeners() {
             notes: document.getElementById('entry-notes').value,
             group_uuid: document.getElementById('entry-group').value || null
         };
-        const res = await apiFetch(uuid ? `/api/keepass/entries/${uuid}` : '/api/keepass/entries', {
-            method: uuid ? 'PUT' : 'POST', body: JSON.stringify(data)
-        });
-        if (res.ok) { closeModals(); refreshData(); toast(uuid ? 'Entrada actualizada' : 'Entrada creada', 'success'); }
-        else { toast('No se pudo guardar la entrada', 'error'); }
+        try {
+            const res = await apiFetch(uuid ? `/api/keepass/entries/${uuid}` : '/api/keepass/entries', {
+                method: uuid ? 'PUT' : 'POST', body: JSON.stringify(data)
+            });
+            if (res.ok) {
+                closeModals();
+                refreshData();
+                toast(uuid ? 'Entrada actualizada' : 'Entrada creada', 'success');
+            } else {
+                const d = await res.json().catch(() => ({}));
+                toast(d.detail || 'No se pudo guardar la entrada', 'error');
+            }
+        } catch (err) {
+            toast('Error de conexión al guardar', 'error');
+        }
     });
 
     document.getElementById('config-form').addEventListener('submit', async (e) => {
@@ -225,17 +235,22 @@ function setupEventListeners() {
     document.getElementById('add-group-btn').onclick = async () => {
         const name = prompt(currentGroupUuid ? `Nuevo subgrupo dentro de "${currentGroupName}":` : 'Nombre del nuevo grupo:');
         if (name && name.trim()) {
-            const res = await apiFetch('/api/keepass/groups', { method: 'POST', body: JSON.stringify({ name: name.trim(), parent_uuid: currentGroupUuid }) });
-            if (res.ok) { refreshData(); toast('Grupo creado', 'success'); }
+            try {
+                const res = await apiFetch('/api/keepass/groups', { method: 'POST', body: JSON.stringify({ name: name.trim(), parent_uuid: currentGroupUuid }) });
+                if (res.ok) { refreshData(); toast('Grupo creado', 'success'); }
+                else { const d = await res.json().catch(() => ({})); toast(d.detail || 'No se pudo crear el grupo', 'error'); }
+            } catch (err) { toast('Error de conexión', 'error'); }
         }
     };
 
     document.getElementById('del-group-btn').onclick = async () => {
         if (!currentGroupUuid) return;
         if (await confirmDialog(`¿Eliminar el grupo "${currentGroupName}" y todo su contenido?`)) {
-            const res = await apiFetch(`/api/keepass/groups/${currentGroupUuid}`, { method: 'DELETE' });
-            if (res.ok) { currentGroupUuid = null; currentGroupName = 'Todas las entradas'; refreshData(); toast('Grupo eliminado', 'success'); }
-            else { toast('No se pudo eliminar el grupo', 'error'); }
+            try {
+                const res = await apiFetch(`/api/keepass/groups/${currentGroupUuid}`, { method: 'DELETE' });
+                if (res.ok) { currentGroupUuid = null; currentGroupName = 'Todas las entradas'; refreshData(); toast('Grupo eliminado', 'success'); }
+                else { const d = await res.json().catch(() => ({})); toast(d.detail || 'No se pudo eliminar el grupo', 'error'); }
+            } catch (err) { toast('Error de conexión', 'error'); }
         }
     };
 
@@ -492,9 +507,11 @@ function openEntryModal(uuid = null) {
 
 async function deleteEntry(uuid) {
     if (await confirmDialog('¿Eliminar esta entrada de forma permanente?')) {
-        const res = await apiFetch(`/api/keepass/entries/${uuid}`, { method: 'DELETE' });
-        if (res.ok) { closeModals(); refreshData(); toast('Entrada eliminada', 'success'); }
-        else { toast('No se pudo eliminar', 'error'); }
+        try {
+            const res = await apiFetch(`/api/keepass/entries/${uuid}`, { method: 'DELETE' });
+            if (res.ok) { closeModals(); refreshData(); toast('Entrada eliminada', 'success'); }
+            else { const d = await res.json().catch(() => ({})); toast(d.detail || 'No se pudo eliminar', 'error'); }
+        } catch (err) { toast('Error de conexión', 'error'); }
     }
 }
 

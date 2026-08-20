@@ -234,50 +234,92 @@ async def get_groups(current_user: dict = Depends(get_current_user)):
 
 @app.post("/api/keepass/groups")
 async def add_group(group: GroupRequest, current_user: dict = Depends(get_current_user)):
-    if require_db().add_group(group.name, group.parent_uuid):
-        audit(current_user["sub"], "group_added", group.name)
-        return {"status": "success"}
-    raise HTTPException(status_code=500, detail="Failed to add group")
+    try:
+        if require_db().add_group(group.name, group.parent_uuid):
+            audit(current_user["sub"], "group_added", group.name)
+            return {"status": "success"}
+        raise HTTPException(status_code=500, detail="No se pudo crear el grupo")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error adding group: %s", e)
+        raise HTTPException(status_code=500, detail=f"Error al crear el grupo: {e}")
 
 
 @app.delete("/api/keepass/groups/{uuid}")
 async def delete_group(uuid: str, current_user: dict = Depends(get_current_user)):
-    if require_db().delete_group(uuid):
-        await sio.emit("entry_change", {"action": "group_delete", "user": current_user["sub"]})
-        audit(current_user["sub"], "group_deleted", uuid)
-        return {"status": "success"}
-    raise HTTPException(status_code=400, detail="No se pudo eliminar el grupo")
+    try:
+        if require_db().delete_group(uuid):
+            await sio.emit("entry_change", {"action": "group_delete", "user": current_user["sub"]})
+            audit(current_user["sub"], "group_deleted", uuid)
+            return {"status": "success"}
+        raise HTTPException(status_code=400, detail="No se pudo eliminar el grupo")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error deleting group: %s", e)
+        raise HTTPException(status_code=500, detail=f"Error al eliminar el grupo: {e}")
 
 
 @app.post("/api/keepass/entries")
 async def add_entry(entry: EntryRequest, current_user: dict = Depends(get_current_user)):
     db = require_db()
-    if db.add_entry(entry.group_uuid, entry.title, entry.username, entry.password, entry.url, entry.notes):
-        await sio.emit("entry_change", {"action": "add", "user": current_user["sub"]})
-        audit(current_user["sub"], "entry_added", entry.title)
-        return {"status": "success"}
-    raise HTTPException(status_code=500, detail="Failed to add entry")
+    try:
+        if db.add_entry(entry.group_uuid, entry.title, entry.username, entry.password, entry.url, entry.notes):
+            await sio.emit("entry_change", {"action": "add", "user": current_user["sub"]})
+            audit(current_user["sub"], "entry_added", entry.title)
+            return {"status": "success"}
+        raise HTTPException(status_code=500, detail="No se pudo guardar la entrada")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error adding entry: %s", e)
+        msg = str(e)
+        if "already exists" in msg.lower():
+            raise HTTPException(status_code=400, detail=f"Ya existe una entrada con el título '{entry.title}' en este grupo.")
+        raise HTTPException(status_code=500, detail=f"Error al guardar la entrada: {msg}")
 
 
 @app.put("/api/keepass/entries/{uuid}")
 async def update_entry(uuid: str, entry: EntryRequest, current_user: dict = Depends(get_current_user)):
     db = require_db()
-    if db.update_entry(uuid, entry.title, entry.username, entry.password,
-                       entry.url, entry.notes, entry.group_uuid):
-        await sio.emit("entry_change", {"action": "update", "uuid": uuid, "user": current_user["sub"]})
-        audit(current_user["sub"], "entry_updated", uuid)
-        return {"status": "success"}
-    raise HTTPException(status_code=404, detail="Entry not found")
+    try:
+        if db.update_entry(uuid, entry.title, entry.username, entry.password,
+                           entry.url, entry.notes, entry.group_uuid):
+            await sio.emit("entry_change", {"action": "update", "uuid": uuid, "user": current_user["sub"]})
+            audit(current_user["sub"], "entry_updated", uuid)
+            return {"status": "success"}
+        raise HTTPException(status_code=404, detail="Entrada no encontrada")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error updating entry: %s", e)
+        msg = str(e)
+        if "already exists" in msg.lower():
+            raise HTTPException(status_code=400, detail=f"Ya existe una entrada con el título '{entry.title}' en este grupo.")
+        raise HTTPException(status_code=500, detail=f"Error al actualizar la entrada: {msg}")
 
 
 @app.delete("/api/keepass/entries/{uuid}")
 async def delete_entry(uuid: str, current_user: dict = Depends(get_current_user)):
     db = require_db()
-    if db.delete_entry(uuid):
-        await sio.emit("entry_change", {"action": "delete", "uuid": uuid, "user": current_user["sub"]})
-        audit(current_user["sub"], "entry_deleted", uuid)
-        return {"status": "success"}
-    raise HTTPException(status_code=404, detail="Entry not found")
+    try:
+        if db.delete_entry(uuid):
+            await sio.emit("entry_change", {"action": "delete", "uuid": uuid, "user": current_user["sub"]})
+            audit(current_user["sub"], "entry_deleted", uuid)
+            return {"status": "success"}
+        raise HTTPException(status_code=404, detail="Entrada no encontrada")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("Error deleting entry: %s", e)
+        raise HTTPException(status_code=500, detail=f"Error al eliminar la entrada: {e}")
 
 
 @app.get("/api/keepass/export")

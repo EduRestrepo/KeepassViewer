@@ -87,12 +87,16 @@ class KeePassManager:
             return recurse(self.kp.root_group)
 
     # ----------------------------------------------------------------- #
+    # ----------------------------------------------------------------- #
     # Groups
     # ----------------------------------------------------------------- #
     def _find_group_by_uuid(self, group_uuid):
         if not group_uuid:
             return self.kp.root_group
-        return self.kp.find_groups(uuid=uuid.UUID(group_uuid), first=True)
+        try:
+            return self.kp.find_groups(uuid=uuid.UUID(str(group_uuid)), first=True)
+        except Exception:
+            return self.kp.root_group
 
     def add_group(self, name, parent_uuid=None):
         with self.lock:
@@ -103,7 +107,10 @@ class KeePassManager:
 
     def delete_group(self, group_uuid):
         with self.lock:
-            group = self.kp.find_groups(uuid=uuid.UUID(group_uuid), first=True)
+            try:
+                group = self.kp.find_groups(uuid=uuid.UUID(str(group_uuid)), first=True)
+            except Exception:
+                return False
             if not group or group == self.kp.root_group:
                 return False
             self.kp.delete_group(group)
@@ -116,20 +123,58 @@ class KeePassManager:
     def add_entry(self, group_uuid, title, username, password, url=None, notes=None):
         with self.lock:
             group = self._find_group_by_uuid(group_uuid) or self.kp.root_group
-            self.kp.add_entry(group, title, username, password, url=url, notes=notes)
-            self.kp.save()
+            # Comprobar si ya existe una entrada duplicada en el mismo grupo
+            clean_title = (title or "").strip()
+            clean_user = (username or "").strip()
+            existing = self.kp.find_entries(
+                title=clean_title,
+                username=clean_user,
+                group=group,
+                first=True,
+                recursive=False
+            )
+            if existing:
+                raise ValueError(f"Ya existe una entrada con el título \"{clean_title}\" en el grupo \"{group.name}\".")
+
+            try:
+                self.kp.add_entry(group, clean_title, clean_user, password, url=url, notes=notes)
+                self.kp.save()
+            except Exception as e:
+                if "already exists" in str(e).lower():
+                    raise ValueError(f"Ya existe una entrada con el título \"{clean_title}\" en el grupo \"{group.name}\".")
+                logger.error("Error saving new entry: %s", e)
+                raise e
             return True
 
     def update_entry(self, entry_uuid, title=None, username=None, password=None,
                      url=None, notes=None, group_uuid=None):
         with self.lock:
-            entry = self.kp.find_entries(uuid=uuid.UUID(entry_uuid), first=True)
+            try:
+                entry = self.kp.find_entries(uuid=uuid.UUID(str(entry_uuid)), first=True)
+            except Exception:
+                return False
             if not entry:
                 return False
+
+            target_group = self._find_group_by_uuid(group_uuid) if group_uuid else entry.group
+            new_title = title.strip() if title is not None else entry.title
+            new_user = username.strip() if username is not None else entry.username
+
+            # Comprobar conflicto con otra entrada distinta en el mismo grupo destino
+            existing = self.kp.find_entries(
+                title=new_title,
+                username=new_user,
+                group=target_group,
+                first=True,
+                recursive=False
+            )
+            if existing and existing.uuid != entry.uuid:
+                raise ValueError(f"Ya existe otra entrada con el título \"{new_title}\" en el grupo \"{target_group.name}\".")
+
             if title is not None:
-                entry.title = title
+                entry.title = new_title
             if username is not None:
-                entry.username = username
+                entry.username = new_user
             # Empty password means "leave unchanged" so the UI never has to hold it
             if password:
                 entry.password = password
@@ -137,16 +182,22 @@ class KeePassManager:
                 entry.url = url
             if notes is not None:
                 entry.notes = notes
-            if group_uuid:
-                target = self._find_group_by_uuid(group_uuid)
-                if target and target != entry.group:
-                    self.kp.move_entry(entry, target)
-            self.kp.save()
+            if group_uuid and target_group and target_group != entry.group:
+                self.kp.move_entry(entry, target_group)
+
+            try:
+                self.kp.save()
+            except Exception as e:
+                logger.error("Error saving updated entry: %s", e)
+                raise e
             return True
 
     def delete_entry(self, entry_uuid):
         with self.lock:
-            entry = self.kp.find_entries(uuid=uuid.UUID(entry_uuid), first=True)
+            try:
+                entry = self.kp.find_entries(uuid=uuid.UUID(str(entry_uuid)), first=True)
+            except Exception:
+                return False
             if not entry:
                 return False
             self.kp.delete_entry(entry)

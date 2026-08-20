@@ -11,8 +11,12 @@ ENV/
 
 # App Specific (SENSITIVE)
 backend/config.json
+backend/audit.log
+*.log
 data/*.kdbx
 *.kdbx
+*.tmp
+data/*.tmp
 
 # IDEs
 .vscode/
