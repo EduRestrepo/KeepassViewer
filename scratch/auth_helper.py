@@ -1,6 +1,7 @@
 import json
+import os
 import subprocess
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 class AuthHandler(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -16,9 +17,8 @@ class AuthHandler(BaseHTTPRequestHandler):
                     cleaned_json = re.sub(r'(?<!\\)\\(?!["\\/bfnrtu])', r'\\\\', post_str)
                     data = json.loads(cleaned_json)
 
-                username = data.get('username', '')
-                password = data.get('password', '')
-
+                username = (data.get('username') or '').strip()
+                password = data.get('password') or ''
 
                 clean_user = username.split('\\')[-1].split('@')[0].strip()
                 if "@" in username or "\\" in username:
@@ -26,47 +26,86 @@ class AuthHandler(BaseHTTPRequestHandler):
                 else:
                     bind_user = f"{clean_user}@PEREZ-LLORCA.NET"
 
-                escaped_bind = bind_user.replace("'", "''")
-                escaped_pass = password.replace("'", "''")
-                escaped_clean = clean_user.replace("'", "''")
-                
-                # PowerShell script block to validate via native .NET AD API
-                ps_code = f"""
+                ps_code = r"""
                 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
                 Add-Type -AssemblyName System.DirectoryServices.AccountManagement
-                try {{
-                    $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new(
-                        [System.DirectoryServices.AccountManagement.ContextType]::Domain,
-                        'PEREZ-LLORCA.NET',
-                        '{escaped_bind}',
-                        '{escaped_pass}'
-                    )
-                    $valid = $pc.ValidateCredentials('{escaped_clean}', '{escaped_pass}')
-                    if (-not $valid) {{
-                        $valid = $pc.ValidateCredentials('{escaped_bind}', '{escaped_pass}')
-                    }}
-                    if ($valid) {{
+                $rawUser = $env:KPV_AUTH_USER
+                $pass = $env:KPV_AUTH_PASS
+                $cleanUser = $env:KPV_AUTH_CLEAN
+                $bindUser = $env:KPV_AUTH_BIND
+                try {
+                    $valid = $false
+                    $pc = $null
+                    $u = $null
+                    try {
+                        $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new(
+                            [System.DirectoryServices.AccountManagement.ContextType]::Domain,
+                            'PEREZ-LLORCA.NET'
+                        )
+                        try { $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $rawUser) } catch {}
+                        if (-not $u -and $cleanUser -ne $rawUser) {
+                            try { $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $cleanUser) } catch {}
+                        }
+                        if ($u -and $u.SamAccountName) {
+                            $valid = $pc.ValidateCredentials($u.SamAccountName, $pass)
+                        }
+                        if (-not $valid) {
+                            $valid = $pc.ValidateCredentials($cleanUser, $pass)
+                        }
+                        if (-not $valid) {
+                            $valid = $pc.ValidateCredentials($bindUser, $pass)
+                        }
+                    } catch {
+                        $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new(
+                            [System.DirectoryServices.AccountManagement.ContextType]::Domain,
+                            'PEREZ-LLORCA.NET',
+                            $bindUser,
+                            $pass
+                        )
+                        $valid = $pc.ValidateCredentials($cleanUser, $pass)
+                        if (-not $valid) {
+                            $valid = $pc.ValidateCredentials($bindUser, $pass)
+                        }
+                    }
+                    if ($valid) {
                         $groups = @()
-                        $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, '{escaped_clean}')
-                        if ($u) {{
-                            foreach ($g in $u.GetAuthorizationGroups()) {{
-                                if ($g.Name) {{ $groups += $g.Name }}
-                                if ($g.DistinguishedName) {{ $groups += $g.DistinguishedName }}
-                            }}
-                        }}
-                        $out = @{{ valid = $true; groups = $groups }}
-                    }} else {{
-                        $out = @{{ valid = $false; groups = @() }}
-                    }}
-                }} catch {{
-                    $out = @{{ valid = $false; error = $_.Exception.Message; groups = @() }}
-                }}
-                $out | ConvertTo-Json
+                        $resolvedName = $cleanUser
+                        try {
+                            if (-not $u) {
+                                $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $rawUser)
+                            }
+                            if (-not $u -and $cleanUser -ne $rawUser) {
+                                $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $cleanUser)
+                            }
+                            if ($u) {
+                                if ($u.SamAccountName) { $resolvedName = $u.SamAccountName }
+                                foreach ($g in $u.GetAuthorizationGroups()) {
+                                    if ($g.Name) { $groups += $g.Name }
+                                    if ($g.DistinguishedName) { $groups += $g.DistinguishedName }
+                                }
+                            }
+                        } catch {}
+                        $out = @{ valid = $true; username = $resolvedName; groups = $groups }
+                    } else {
+                        $out = @{ valid = $false; groups = @() }
+                    }
+                } catch {
+                    $out = @{ valid = $false; error = $_.Exception.Message; groups = @() }
+                }
+                $out | ConvertTo-Json -Compress
                 """
+
+                env = os.environ.copy()
+                env['KPV_AUTH_USER'] = username
+                env['KPV_AUTH_PASS'] = password
+                env['KPV_AUTH_CLEAN'] = clean_user
+                env['KPV_AUTH_BIND'] = bind_user
 
                 proc = subprocess.run(
                     ["powershell", "-NoProfile", "-Command", ps_code],
-                    capture_output=True
+                    env=env,
+                    capture_output=True,
+                    timeout=20
                 )
 
                 stdout_text = proc.stdout.decode('utf-8', errors='replace').strip()
@@ -93,7 +132,7 @@ class AuthHandler(BaseHTTPRequestHandler):
             self.send_response(404)
             self.end_headers()
 
-def run(server_class=HTTPServer, handler_class=AuthHandler, port=8888):
+def run(server_class=ThreadingHTTPServer, handler_class=AuthHandler, port=8888):
     server_address = ('', port)
     httpd = server_class(server_address, handler_class)
     print(f"Starting Auth Bridge on port {port}...")

@@ -1,4 +1,7 @@
+import io
+import os
 import uuid
+import shutil
 import threading
 import logging
 
@@ -13,17 +16,42 @@ class KeePassManager:
         self.file_path = file_path
         self.password = password
         self.kp = None
+        self._last_mtime = None
         self.lock = threading.RLock()
 
-    def open(self, password):
+    def _current_mtime(self):
         try:
-            self.kp = PyKeePass(self.file_path, password=password)
-            self.password = password
-            return True
-        except CredentialsError:
-            return False
-        except Exception as e:
-            logger.error("Error opening KeePass file: %s", e)
+            return os.path.getmtime(self.file_path)
+        except OSError:
+            return None
+
+    def open(self, password):
+        with self.lock:
+            try:
+                self.kp = PyKeePass(self.file_path, password=password)
+                self.password = password
+                self._last_mtime = self._current_mtime()
+                return True
+            except CredentialsError:
+                return False
+            except Exception as e:
+                logger.error("Error opening KeePass file: %s", e)
+                return False
+
+    def reload_if_changed(self):
+        """Reload the database from disk if modified externally (e.g. OneDrive sync)."""
+        with self.lock:
+            if not self.kp or not self.password:
+                return False
+            mtime = self._current_mtime()
+            if mtime is not None and self._last_mtime is not None and mtime != self._last_mtime:
+                try:
+                    self.kp = PyKeePass(self.file_path, password=self.password)
+                    self._last_mtime = mtime
+                    logger.info("Reloaded KeePass database after external modification.")
+                    return True
+                except Exception as e:
+                    logger.warning("Could not reload externally modified KeePass file: %s", e)
             return False
 
     def close(self):
@@ -31,6 +59,7 @@ class KeePassManager:
         with self.lock:
             self.kp = None
             self.password = None
+            self._last_mtime = None
 
     @property
     def is_open(self):
@@ -42,6 +71,7 @@ class KeePassManager:
     def get_entries(self, include_secrets=False):
         """Return entries. Passwords are omitted unless include_secrets=True."""
         with self.lock:
+            self.reload_if_changed()
             if not self.kp:
                 return []
             entries = []
@@ -65,6 +95,7 @@ class KeePassManager:
     def get_password(self, entry_uuid):
         """Return a single entry's password on demand (for reveal/copy)."""
         with self.lock:
+            self.reload_if_changed()
             if not self.kp:
                 return None
             entry = self.kp.find_entries(uuid=uuid.UUID(entry_uuid), first=True)
@@ -72,6 +103,7 @@ class KeePassManager:
 
     def get_groups(self):
         with self.lock:
+            self.reload_if_changed()
             if not self.kp:
                 return {}
 
@@ -88,22 +120,37 @@ class KeePassManager:
 
     # ----------------------------------------------------------------- #
     def _save_db(self):
-        try:
-            self.kp.save()
-        except Exception as primary_err:
-            logger.warning("Standard pykeepass save failed (%s), attempting buffer write...", primary_err)
+        buf = io.BytesIO()
+        self.kp.save(filename=buf)
+        content = buf.getvalue()
+
+        # Create a safety backup before overwriting
+        if os.path.exists(self.file_path):
             try:
-                import io
-                buf = io.BytesIO()
-                self.kp.save(filename=buf)
-                buf.seek(0)
-                content = buf.getvalue()
-                with open(self.file_path, "wb") as f:
-                    f.write(content)
-                logger.info("Buffer write succeeded.")
-            except Exception as secondary_err:
-                logger.error("Buffer write also failed: %s", secondary_err)
-                raise primary_err
+                shutil.copy2(self.file_path, f"{self.file_path}.bak")
+            except Exception as bak_err:
+                logger.warning("Could not create .bak backup: %s", bak_err)
+
+        tmp_path = f"{self.file_path}.tmp"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self.file_path)
+        except Exception as atomic_err:
+            logger.warning("Atomic replace failed (%s), falling back to direct write...", atomic_err)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+            with open(self.file_path, "wb") as f:
+                f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
+
+        self._last_mtime = self._current_mtime()
 
     # ----------------------------------------------------------------- #
     # Groups

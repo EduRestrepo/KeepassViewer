@@ -16,6 +16,7 @@ from ldap3 import (
     SIMPLE as LDAP_SIMPLE,
     SUBTREE,
 )
+from ldap3.utils.conv import escape_filter_chars
 from jose import JWTError, jwt
 from cryptography.fernet import Fernet
 import requests
@@ -233,6 +234,45 @@ def _authenticate_local(username, password, config):
     return None
 
 
+def _extract_group_cn(group_str: str) -> str:
+    s = str(group_str).strip()
+    if s.lower().startswith("cn="):
+        # Extract CN value up to the first unescaped comma
+        val = []
+        escaped = False
+        for ch in s[3:]:
+            if escaped:
+                val.append(ch)
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == ",":
+                break
+            else:
+                val.append(ch)
+        return "".join(val).strip()
+    return s
+
+
+def user_in_required_groups(user_groups, required_group_spec: Optional[str]) -> bool:
+    """Return True if user_groups matches any comma/semicolon-separated required group."""
+    if not required_group_spec or not str(required_group_spec).strip():
+        return True
+    required = [
+        g.strip().lower()
+        for g in str(required_group_spec).replace(";", ",").split(",")
+        if g.strip()
+    ]
+    if not required:
+        return True
+    for g in (user_groups or []):
+        raw = str(g).strip().lower()
+        cn = _extract_group_cn(g).lower()
+        if raw in required or cn in required:
+            return True
+    return False
+
+
 def _authenticate_ad(username, password, config):
     ad_server = config.get("ad_server")
     ad_domain = config.get("ad_domain")
@@ -242,7 +282,8 @@ def _authenticate_ad(username, password, config):
     admin_u = config.get("admin_user", "")
     required_group = config.get("ad_group")
 
-    clean_username = username.split("\\")[-1].split("@")[0].strip()
+    raw_user = username.strip()
+    clean_username = raw_user.split("\\")[-1].split("@")[0].strip()
 
     def role_for(user):
         return "admin" if admin_u and user.lower() == admin_u.lower() else "user"
@@ -251,21 +292,23 @@ def _authenticate_ad(username, password, config):
     try:
         bridge_res = requests.post(
             "http://host.docker.internal:8888/auth",
-            json={"username": username, "password": password},
-            timeout=5,
+            json={"username": raw_user, "password": password},
+            timeout=25,
         )
         if bridge_res.status_code == 200:
             result = bridge_res.json()
             if result.get("valid"):
-                if required_group:
-                    groups = result.get("groups", [])
-                    if not any(required_group.lower() in str(g).lower() for g in groups):
-                        logger.info("AD bridge: %s not in required group %s", username, required_group)
-                        return None
-                return {"username": clean_username, "role": role_for(clean_username)}
-            logger.debug("AD bridge reported invalid creds for %s, trying direct LDAP", username)
-    except requests.exceptions.RequestException:
-        logger.debug("AD bridge unavailable, falling back to direct LDAP")
+                groups = result.get("groups", [])
+                if not user_in_required_groups(groups, required_group):
+                    logger.info("AD bridge: %s not in required group %s", raw_user, required_group)
+                    return None
+                resolved_user = result.get("username") or clean_username
+                return {"username": resolved_user, "role": role_for(resolved_user)}
+            logger.warning("AD bridge reported invalid creds for %s (error: %s), trying direct LDAP", raw_user, result.get("error"))
+    except requests.exceptions.Timeout:
+        logger.warning("AD bridge timed out after 25s for %s, falling back to direct LDAP", raw_user)
+    except requests.exceptions.RequestException as e:
+        logger.warning("AD bridge unavailable for %s (%s), falling back to direct LDAP", raw_user, e)
 
     # 2) Direct LDAP via proxy/server
     host, port = _parse_ldap_host(ad_server)
@@ -273,11 +316,11 @@ def _authenticate_ad(username, password, config):
     if service_pass:
         service_user = admin_u
     else:
-        service_user = username
+        service_user = raw_user
         service_pass = password
 
     try:
-        server = LDAPServer(host, port=port, get_info=LDAP_ALL)
+        server = LDAPServer(host, port=port, get_info=LDAP_ALL, connect_timeout=5)
         if "@" in service_user or "\\" in service_user:
             bind_user = service_user
         else:
@@ -290,41 +333,48 @@ def _authenticate_ad(username, password, config):
                                   password=service_pass, authentication=LDAP_NTLM,
                                   receive_timeout=10, auto_referrals=False)
             if not conn.bind():
-                logger.info("AD service bind failed for %s: %s", username, conn.result)
+                logger.info("AD service bind failed for %s: %s", raw_user, conn.result)
                 return None
 
         search_base = ",".join(f"DC={p}" for p in ad_domain.strip().split("."))
+        esc_raw = escape_filter_chars(raw_user)
+        esc_clean = escape_filter_chars(clean_username)
+        if "@" in raw_user:
+            search_filter = f"(|(userPrincipalName={esc_raw})(mail={esc_raw})(sAMAccountName={esc_clean}))"
+        else:
+            search_filter = f"(sAMAccountName={esc_clean})"
+
         conn.search(search_base=search_base,
-                    search_filter=f"(sAMAccountName={clean_username})",
+                    search_filter=search_filter,
                     search_scope=SUBTREE,
-                    attributes=["distinguishedName", "memberOf"])
+                    attributes=["distinguishedName", "memberOf", "sAMAccountName"])
         if not conn.entries:
-            logger.info("AD user %s not found in search", clean_username)
+            logger.info("AD user %s not found in search", raw_user)
             return None
 
         user_entry = conn.entries[0]
         user_dn = user_entry.entry_dn
+        sam_name = str(user_entry.sAMAccountName.value) if hasattr(user_entry, "sAMAccountName") and user_entry.sAMAccountName.value else clean_username
 
         # Verify password by binding as the user's DN
         user_conn = LDAPConnection(server, user=user_dn, password=password,
                                    authentication=LDAP_SIMPLE, receive_timeout=10, auto_referrals=False)
         if not user_conn.bind():
             # Try NTLM bind if SIMPLE DN bind fails
-            user_conn = LDAPConnection(server, user=f"{ad_domain.strip()}\\{clean_username}", password=password,
+            user_conn = LDAPConnection(server, user=f"{ad_domain.strip()}\\{sam_name}", password=password,
                                        authentication=LDAP_NTLM, receive_timeout=10, auto_referrals=False)
             if not user_conn.bind():
-                logger.info("AD user password bind failed for %s", username)
+                logger.info("AD user password bind failed for %s", raw_user)
                 return None
 
-        if required_group:
-            user_groups = user_entry.memberOf.value if hasattr(user_entry, "memberOf") else []
-            if isinstance(user_groups, str):
-                user_groups = [user_groups]
-            if not any(required_group.lower() in str(g).lower() for g in (user_groups or [])):
-                logger.info("AD direct: %s not in required group %s", username, required_group)
-                return None
+        user_groups = user_entry.memberOf.value if hasattr(user_entry, "memberOf") else []
+        if isinstance(user_groups, str):
+            user_groups = [user_groups]
+        if not user_in_required_groups(user_groups, required_group):
+            logger.info("AD direct: %s not in required group %s", raw_user, required_group)
+            return None
 
-        return {"username": clean_username, "role": role_for(clean_username)}
+        return {"username": sam_name, "role": role_for(sam_name)}
     except Exception as e:
         logger.error("AD authentication error: %s", e)
         return None

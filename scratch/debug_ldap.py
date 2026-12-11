@@ -1,4 +1,5 @@
 from ldap3 import Server, Connection, NTLM, ALL
+import os
 import traceback
 import sys
 
@@ -6,8 +7,8 @@ def test():
     try:
         host = '192.168.1.190'
         port = 389
-        user = r'perezllorca.com\erqadmin'
-        password = 'M3ns083118019..'
+        user = os.environ.get('AD_TEST_USER', r'perezllorca.com\erqadmin')
+        password = os.environ.get('AD_TEST_PASS', '')
         
         print(f"DEBUG: Connecting to {host}:{port} as {user}")
         server = Server(host, port=port, get_info=ALL)

@@ -12,6 +12,7 @@ ENV/
 # App Specific (SENSITIVE)
 backend/config.json
 backend/audit.log
+logs/
 *.log
 data/*.kdbx
 *.kdbx

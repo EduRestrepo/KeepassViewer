@@ -118,6 +118,20 @@ function setupEventListeners() {
     document.getElementById('theme-btn').onclick = () =>
         applyTheme(document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark');
 
+    const toggleLoginPass = document.getElementById('toggle-login-pass');
+    if (toggleLoginPass) {
+        toggleLoginPass.onclick = () => {
+            const passInput = document.getElementById('password');
+            const isPassword = passInput.type === 'password';
+            passInput.type = isPassword ? 'text' : 'password';
+            const icon = toggleLoginPass.querySelector('i');
+            if (icon) {
+                icon.setAttribute('data-lucide', isPassword ? 'eye-off' : 'eye');
+                refreshIcons();
+            }
+        };
+    }
+
     document.getElementById('login-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         try {
@@ -365,10 +379,17 @@ function renderEntries(filter = '') {
         const tdUrl = document.createElement('td');
         tdUrl.setAttribute('data-label', 'URL');
         if (entry.url) {
-            const a = document.createElement('a');
-            a.href = entry.url; a.target = '_blank'; a.rel = 'noopener noreferrer';
-            a.className = 'url-link'; a.textContent = entry.url;
-            tdUrl.appendChild(a);
+            const rawUrl = entry.url.trim();
+            if (/^https?:\/\//i.test(rawUrl)) {
+                const a = document.createElement('a');
+                a.href = rawUrl; a.target = '_blank'; a.rel = 'noopener noreferrer';
+                a.className = 'url-link'; a.textContent = rawUrl;
+                tdUrl.appendChild(a);
+            } else {
+                const span = document.createElement('span');
+                span.className = 'val-text'; span.textContent = rawUrl;
+                tdUrl.appendChild(span);
+            }
         }
 
         const tdActions = document.createElement('td');
@@ -437,7 +458,7 @@ function showScreen(id) {
     const header = document.getElementById('app-header');
     header.classList.toggle('hidden', id === 'login');
 
-    const isAdmin = currentUser && (currentUser.role === 'admin' || currentUser.username === 'admin');
+    const isAdmin = currentUser && currentUser.role === 'admin';
     document.getElementById('config-btn').classList.toggle('hidden', !(isAdmin && id !== 'login'));
     document.getElementById('lock-btn').classList.toggle('hidden', id === 'login');
     document.getElementById('lock-db-btn').classList.toggle('hidden', id !== 'main');
@@ -517,7 +538,7 @@ async function deleteEntry(uuid) {
 
 /* ---------- Admin modal ---------- */
 async function openAdminModal() {
-    const isAdmin = currentUser && (currentUser.role === 'admin' || currentUser.username === 'admin');
+    const isAdmin = currentUser && currentUser.role === 'admin';
     if (!isAdmin) { toast('Solo el administrador puede acceder a la configuración', 'error'); return; }
 
     document.getElementById('config-form').reset();

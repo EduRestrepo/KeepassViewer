@@ -1,6 +1,7 @@
 import os
 import time
 import logging
+from logging.handlers import RotatingFileHandler
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -16,6 +17,7 @@ from keepass_manager import KeePassManager
 from auth import (
     authenticate_user, load_config, save_config, create_access_token,
     verify_token, encrypt_value, decrypt_value, ensure_security,
+    user_in_required_groups,
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -48,16 +50,25 @@ sio = socketio.AsyncServer(
 socket_app = socketio.ASGIApp(sio, app)
 
 # --------------------------------------------------------------------------- #
-# Audit log
+# Audit log (with rotation and configurable persistent path)
 # --------------------------------------------------------------------------- #
-AUDIT_PATH = os.path.join(os.path.dirname(__file__), "audit.log")
+AUDIT_PATH = os.environ.get("KPV_AUDIT_PATH") or os.path.join(os.path.dirname(__file__), "logs", "audit.log")
+os.makedirs(os.path.dirname(AUDIT_PATH), exist_ok=True)
+_audit_logger = logging.getLogger("kpv.audit")
+_audit_logger.setLevel(logging.INFO)
+_audit_logger.propagate = False
+if not _audit_logger.handlers:
+    _audit_handler = RotatingFileHandler(
+        AUDIT_PATH, maxBytes=5 * 1024 * 1024, backupCount=5, encoding="utf-8"
+    )
+    _audit_handler.setFormatter(logging.Formatter("%(message)s"))
+    _audit_logger.addHandler(_audit_handler)
 
 
 def audit(user: str, action: str, detail: str = ""):
-    line = f"{datetime.now(timezone.utc).isoformat()}\t{user}\t{action}\t{detail}\n"
+    line = f"{datetime.now(timezone.utc).isoformat()}\t{user}\t{action}\t{detail}"
     try:
-        with open(AUDIT_PATH, "a", encoding="utf-8") as f:
-            f.write(line)
+        _audit_logger.info(line)
     except Exception as e:
         logger.warning("Could not write audit log: %s", e)
 
@@ -70,15 +81,29 @@ MAX_ATTEMPTS = 5
 WINDOW_SECONDS = 300
 
 
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("x-forwarded-for")
+    if xff:
+        return xff.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
 def _rate_key(request: Request, username: str) -> str:
-    ip = request.client.host if request.client else "unknown"
-    return f"{ip}:{username.lower()}"
+    return f"{_client_ip(request)}:{username.lower()}"
 
 
 def check_rate_limit(key: str):
     now = time.time()
+    # Prune stale keys periodically
+    if len(_FAILED) > 1000:
+        stale = [k for k, ts in _FAILED.items() if not any(now - t < WINDOW_SECONDS for t in ts)]
+        for k in stale:
+            _FAILED.pop(k, None)
     attempts = [t for t in _FAILED.get(key, []) if now - t < WINDOW_SECONDS]
-    _FAILED[key] = attempts
+    if attempts:
+        _FAILED[key] = attempts
+    else:
+        _FAILED.pop(key, None)
     if len(attempts) >= MAX_ATTEMPTS:
         raise HTTPException(status_code=429, detail="Demasiados intentos. Espera unos minutos.")
 
@@ -187,9 +212,10 @@ async def open_keepass(req: KeePassOpenRequest, current_user: dict = Depends(get
             req_password = decrypt_value(config.get("keepass_password"))
 
     if not req_password:
-        raise HTTPException(status_code=401, detail="Contraseña maestra requerida")
+        raise HTTPException(status_code=403, detail="Contraseña maestra requerida")
 
     if kp_manager and kp_manager.is_open and req_password == kp_master_password:
+        kp_manager.reload_if_changed()
         return {"status": "success", "message": "Database already open"}
 
     kp_manager = KeePassManager(file_path)
@@ -197,7 +223,7 @@ async def open_keepass(req: KeePassOpenRequest, current_user: dict = Depends(get
         kp_master_password = req_password
         audit(current_user["sub"], "db_unlocked")
         return {"status": "success"}
-    raise HTTPException(status_code=401, detail="Contraseña maestra incorrecta")
+    raise HTTPException(status_code=403, detail="Contraseña maestra incorrecta")
 
 
 @app.post("/api/keepass/lock")
@@ -394,10 +420,9 @@ async def test_ad_config(req: ADTestRequest, current_user: dict = Depends(requir
         if bridge_res.status_code == 200:
             result = bridge_res.json()
             if result.get("valid"):
-                if req.ad_group:
-                    groups = result.get("groups", [])
-                    if not any(req.ad_group.lower() in g.lower() for g in groups):
-                        return {"status": "error", "message": f"El usuario no pertenece al grupo: {req.ad_group}"}
+                groups = result.get("groups", [])
+                if not user_in_required_groups(groups, req.ad_group):
+                    return {"status": "error", "message": f"El usuario no pertenece al grupo: {req.ad_group}"}
                 return {"status": "success", "message": "¡Conexión y autenticación exitosas (vía Bridge)!"}
             return {"status": "error", "message": f"Fallo de autenticación: {result.get('error', 'Credenciales inválidas')}"}
     except _requests.exceptions.RequestException:
