@@ -33,6 +33,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                 $pass = $env:KPV_AUTH_PASS
                 $cleanUser = $env:KPV_AUTH_CLEAN
                 $bindUser = $env:KPV_AUTH_BIND
+                $lastErr = $null
                 try {
                     $valid = $false
                     $pc = $null
@@ -42,9 +43,9 @@ class AuthHandler(BaseHTTPRequestHandler):
                             [System.DirectoryServices.AccountManagement.ContextType]::Domain,
                             'PEREZ-LLORCA.NET'
                         )
-                        try { $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $rawUser) } catch {}
+                        $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $rawUser)
                         if (-not $u -and $cleanUser -ne $rawUser) {
-                            try { $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $cleanUser) } catch {}
+                            $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $cleanUser)
                         }
                         if ($u -and $u.SamAccountName) {
                             $valid = $pc.ValidateCredentials($u.SamAccountName, $pass)
@@ -56,17 +57,38 @@ class AuthHandler(BaseHTTPRequestHandler):
                             $valid = $pc.ValidateCredentials($bindUser, $pass)
                         }
                     } catch {
-                        $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new(
-                            [System.DirectoryServices.AccountManagement.ContextType]::Domain,
-                            'PEREZ-LLORCA.NET',
-                            $bindUser,
-                            $pass
-                        )
-                        $valid = $pc.ValidateCredentials($cleanUser, $pass)
-                        if (-not $valid) {
-                            $valid = $pc.ValidateCredentials($bindUser, $pass)
+                        $lastErr = $_.Exception.Message
+                        $pc = $null
+                    }
+
+                    if (-not $valid) {
+                        try {
+                            $pc = [System.DirectoryServices.AccountManagement.PrincipalContext]::new(
+                                [System.DirectoryServices.AccountManagement.ContextType]::Domain,
+                                'PEREZ-LLORCA.NET',
+                                $bindUser,
+                                $pass
+                            )
+                            $u = $null
+                            try { $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $rawUser) } catch {}
+                            if (-not $u -and $cleanUser -ne $rawUser) {
+                                try { $u = [System.DirectoryServices.AccountManagement.UserPrincipal]::FindByIdentity($pc, $cleanUser) } catch {}
+                            }
+                            if ($u -and $u.SamAccountName) {
+                                $valid = $pc.ValidateCredentials($u.SamAccountName, $pass)
+                            }
+                            if (-not $valid) {
+                                $valid = $pc.ValidateCredentials($cleanUser, $pass)
+                            }
+                            if (-not $valid) {
+                                $valid = $pc.ValidateCredentials($bindUser, $pass)
+                            }
+                            if ($valid) { $lastErr = $null }
+                        } catch {
+                            $lastErr = $_.Exception.Message
                         }
                     }
+
                     if ($valid) {
                         $groups = @()
                         $resolvedName = $cleanUser
@@ -87,7 +109,7 @@ class AuthHandler(BaseHTTPRequestHandler):
                         } catch {}
                         $out = @{ valid = $true; username = $resolvedName; groups = $groups }
                     } else {
-                        $out = @{ valid = $false; groups = @() }
+                        $out = @{ valid = $false; error = $lastErr; groups = @() }
                     }
                 } catch {
                     $out = @{ valid = $false; error = $_.Exception.Message; groups = @() }

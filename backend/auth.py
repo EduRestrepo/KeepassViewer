@@ -177,7 +177,7 @@ def ensure_security() -> None:
 
 
 def _rotate_encrypted_values(config: dict, old_key: str, new_key: str) -> None:
-    for field in ("keepass_password", "azure_client_secret"):
+    for field in ("keepass_password", "azure_client_secret", "ldap_service_pass"):
         val = config.get(field)
         if val:
             plain = decrypt_value(val, old_key)
@@ -312,9 +312,9 @@ def _authenticate_ad(username, password, config):
 
     # 2) Direct LDAP via proxy/server
     host, port = _parse_ldap_host(ad_server)
-    service_pass = decrypt_value(config.get("admin_pass_ldap", "")) or config.get("ldap_service_pass", "")
+    service_pass = decrypt_value(config.get("admin_pass_ldap", "")) or decrypt_value(config.get("ldap_service_pass", "")) or config.get("ldap_service_pass", "")
     if service_pass:
-        service_user = admin_u
+        service_user = config.get("ldap_service_user") or admin_u
     else:
         service_user = raw_user
         service_pass = password

@@ -366,7 +366,7 @@ async def get_config(current_user: dict = Depends(require_admin)):
     config = load_config()
     # Never leak secrets back to the client
     safe = dict(config)
-    for k in ("admin_pass", "keepass_password", "azure_client_secret", "secret_key"):
+    for k in ("admin_pass", "keepass_password", "azure_client_secret", "secret_key", "ldap_service_pass"):
         if safe.get(k):
             safe[k] = ""
             safe[f"{k}_set"] = True
